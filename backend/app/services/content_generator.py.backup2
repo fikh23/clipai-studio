@@ -1,0 +1,209 @@
+import re
+from datetime import datetime
+
+
+STOPWORDS = {
+    "yang", "dan", "di", "ke", "dari", "ini", "itu",
+    "untuk", "dengan", "atau", "ada", "adalah", "jadi",
+    "akan", "sudah", "belum", "bisa", "tidak", "enggak",
+    "nggak", "aku", "saya", "kamu", "dia", "mereka",
+    "kita", "kami", "pada", "dalam", "karena", "kalau",
+    "seperti", "saat", "lebih", "juga", "apa", "ya",
+    "nah", "kan", "sih", "deh", "dong", "the", "a",
+    "an", "is", "are", "was", "were", "to", "of",
+    "in", "on", "and", "for", "with", "dulu",
+    "sangat", "banget", "masih", "sampai", "tersebut",
+    "mereka", "kalian", "bagaimana", "kenapa"
+}
+
+TOPIC_TAGS = {
+    "cabai": ["BudidayaCabai", "PetaniCabai", "TanamanCabai"],
+    "pertanian": ["PertanianIndonesia", "DuniaPertanian"],
+    "petani": ["PetaniIndonesia", "KehidupanPetani"],
+    "pasir": ["LahanPasir", "PertanianLahanPasir"],
+    "tanam": ["TipsBertani", "CaraMenanam"],
+    "tanaman": ["BudidayaTanaman", "Tanaman"],
+    "pupuk": ["PupukTanaman", "TipsBertani"],
+    "panen": ["HasilPanen", "PetaniIndonesia"],
+    "tanah": ["KesuburanTanah", "TipsBertani"],
+    "bisnis": ["BisnisIndonesia", "TipsBisnis"],
+    "usaha": ["PeluangUsaha", "TipsUsaha"],
+    "masak": ["ResepMasakan", "KulinerIndonesia"],
+    "makanan": ["KulinerIndonesia", "Makanan"],
+    "sekolah": ["Pendidikan", "DuniaPendidikan"],
+    "belajar": ["TipsBelajar", "Edukasi"],
+    "teknologi": ["Teknologi", "InfoTeknologi"],
+}
+
+
+def clean_text(text: str) -> str:
+    text = re.sub(r"\s+", " ", text or "")
+    text = re.sub(r"\s+([,.!?;:])", r"\1", text)
+    text = re.sub(r"([,.!?])([^\s])", r"\1 \2", text)
+    return text.strip(" \t\n-,")
+
+
+def split_sentences(text: str) -> list[str]:
+    parts = re.split(r"(?<=[.!?])\s+", clean_text(text))
+    return [
+        part.strip()
+        for part in parts
+        if len(part.strip()) > 12
+    ]
+
+
+def extract_keywords(text: str, limit: int = 6) -> list[str]:
+    words = re.findall(r"[a-zA-ZÀ-ÿ0-9]+", text.lower())
+    frequencies = {}
+
+    for word in words:
+        if len(word) < 4 or word in STOPWORDS or word.isdigit():
+            continue
+        frequencies[word] = frequencies.get(word, 0) + 1
+
+    ranked = sorted(
+        frequencies.items(),
+        key=lambda item: (-item[1], item[0])
+    )
+
+    return [word for word, _ in ranked[:limit]]
+
+
+def make_title(clip_title: str, transcript: str) -> str:
+    source = clean_text(clip_title)
+    lower = source.lower()
+
+    # Rapikan kata penghubung yang tidak cocok di awal judul.
+    source = re.sub(
+        r"^(dan|nah|jadi|terus|karena|untuk|lalu)\s+",
+        "",
+        source,
+        flags=re.IGNORECASE
+    )
+
+    # Judul khusus berdasarkan konteks yang jelas dalam transkrip.
+    if "petani" in transcript.lower() and (
+        "bahagia" in transcript.lower()
+        or "senang" in transcript.lower()
+    ):
+        return "Alasan Petani Ini Bahagia Menjalani Pekerjaannya"
+
+    if "cabai" in transcript.lower() and (
+        "lahan pasir" in transcript.lower()
+        or "tanah pasir" in transcript.lower()
+    ):
+        if any(word in lower for word in ["cara", "budidaya", "tanam"]):
+            return "Cara Budidaya Cabai di Lahan Pasir"
+
+    # Jika judul berupa pertanyaan, pertahankan bentuk pertanyaannya.
+    if source.endswith("?"):
+        return source[0].upper() + source[1:]
+
+    # Hindari judul terlalu panjang atau terpotong di tengah kata.
+    if len(source) > 85:
+        source = source[:85].rsplit(" ", 1)[0].rstrip(" ,.-")
+
+    if source:
+        source = source[0].upper() + source[1:]
+
+    return source or "Hal Menarik yang Perlu Kamu Ketahui"
+
+
+def make_description(transcript: str) -> str:
+    sentences = split_sentences(transcript)
+
+    if not sentences:
+        return clean_text(transcript)
+
+    # Ambil maksimal tiga kalimat dari isi transkrip.
+    selected = sentences[:3]
+
+    # Rapikan awal kalimat tanpa mengubah inti pembicaraan.
+    cleaned = []
+    for sentence in selected:
+        sentence = re.sub(
+            r"^(dan|nah|jadi|terus|lalu)\s+",
+            "",
+            sentence,
+            flags=re.IGNORECASE
+        )
+        sentence = sentence.strip()
+
+        if sentence:
+            sentence = sentence[0].upper() + sentence[1:]
+            cleaned.append(sentence)
+
+    description = " ".join(cleaned)
+
+    if not description.endswith((".", "!", "?")):
+        description += "."
+
+    lower = transcript.lower()
+
+    if any(word in lower for word in ["cara", "bagaimana", "tips"]):
+        ending = "Punya pengalaman atau tips lain? Yuk, bagikan di kolom komentar!"
+    elif any(word in lower for word in ["petani", "pertanian", "tanaman", "cabai"]):
+        ending = "Bagaimana menurut kamu? Tulis pendapatmu di kolom komentar!"
+    elif any(word in lower for word in ["bisnis", "usaha", "jualan"]):
+        ending = "Apakah kamu tertarik mencobanya? Bagikan pendapatmu!"
+    else:
+        ending = "Apa pendapatmu tentang hal ini? Yuk, diskusikan di kolom komentar!"
+
+    return f"{description}\n\n{ending}"
+
+
+def make_hashtags(transcript: str) -> str:
+    lower = transcript.lower()
+    keywords = extract_keywords(transcript, limit=5)
+
+    hashtags = []
+
+    for topic, tags in TOPIC_TAGS.items():
+        if topic in lower:
+            hashtags.extend(tags)
+
+    for keyword in keywords:
+        tag = re.sub(r"[^a-zA-Z0-9]", "", keyword)
+        if len(tag) >= 4:
+            hashtags.append(tag.capitalize())
+
+    # Hashtag umum ditambahkan secukupnya.
+    hashtags.extend(["Shorts", "Reels"])
+
+    # Hilangkan duplikasi dan batasi jumlah hashtag.
+    result = []
+    seen = set()
+
+    for tag in hashtags:
+        normalized = tag.lower()
+        if normalized not in seen:
+            seen.add(normalized)
+            result.append("#" + tag)
+
+        if len(result) >= 10:
+            break
+
+    return " ".join(result)
+
+
+def generate_social_content(
+    clip_title: str,
+    transcript_text: str
+) -> dict:
+    transcript = clean_text(transcript_text)
+
+    if not transcript:
+        raise ValueError(
+            "Transkrip klip kosong. Konten tidak dapat dibuat."
+        )
+
+    social_title = make_title(clip_title, transcript)
+    social_description = make_description(transcript)
+    social_hashtags = make_hashtags(transcript)
+
+    return {
+        "social_title": social_title,
+        "social_description": social_description,
+        "social_hashtags": social_hashtags,
+        "social_generated_at": datetime.now()
+    }

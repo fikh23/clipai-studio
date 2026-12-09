@@ -1,0 +1,88 @@
+import re
+from datetime import datetime
+
+
+STOPWORDS = {
+    "yang", "dan", "di", "ke", "dari", "ini", "itu",
+    "untuk", "dengan", "atau", "ada", "adalah", "jadi",
+    "akan", "sudah", "belum", "bisa", "tidak", "enggak",
+    "nggak", "aku", "saya", "kamu", "dia", "mereka",
+    "kita", "kami", "pada", "dalam", "karena", "kalau",
+    "seperti", "saat", "lebih", "juga", "apa", "ya",
+    "nah", "kan", "sih", "deh", "dong", "the", "a",
+    "an", "is", "are", "was", "were", "to", "of",
+    "in", "on", "and", "for", "with"
+}
+
+
+def clean_text(text: str) -> str:
+    text = re.sub(r"\s+", " ", text or "")
+    return text.strip()
+
+
+def extract_keywords(text: str, limit: int = 5) -> list[str]:
+    words = re.findall(r"[a-zA-ZÀ-ÿ0-9]+", text.lower())
+    frequencies = {}
+
+    for word in words:
+        if len(word) < 4 or word in STOPWORDS or word.isdigit():
+            continue
+
+        frequencies[word] = frequencies.get(word, 0) + 1
+
+    ranked = sorted(
+        frequencies.items(),
+        key=lambda item: item[1],
+        reverse=True
+    )
+
+    return [word for word, _ in ranked[:limit]]
+
+
+def generate_social_content(
+    clip_title: str,
+    transcript_text: str
+) -> dict:
+    transcript = clean_text(transcript_text)
+
+    if not transcript:
+        raise ValueError(
+            "Transkrip klip kosong. Konten tidak dapat dibuat."
+        )
+
+    sentences = re.split(r"(?<=[.!?])\s+", transcript)
+    sentences = [s.strip() for s in sentences if s.strip()]
+
+    opening = sentences[0] if sentences else transcript
+    opening = opening[:180].strip()
+
+    title_source = clean_text(clip_title)
+
+    if len(title_source) > 90:
+        title_source = title_source[:87].rstrip() + "..."
+
+    social_title = title_source or opening[:90]
+
+    description = (
+        f"{opening}\n\n"
+        "Simak klip ini sampai selesai dan bagikan pendapatmu "
+        "di kolom komentar!"
+    )
+
+    keywords = extract_keywords(transcript)
+
+    hashtags = ["#Shorts", "#Reels", "#VideoViral"]
+
+    for keyword in keywords:
+        tag = re.sub(r"[^a-zA-Z0-9]", "", keyword)
+        if tag:
+            hashtags.append("#" + tag.capitalize())
+
+    social_hashtags = " ".join(dict.fromkeys(hashtags))
+
+    return {
+        "social_title": social_title,
+        "social_description": description,
+        "social_hashtags": social_hashtags,
+        "social_generated_at": datetime.now()
+    }

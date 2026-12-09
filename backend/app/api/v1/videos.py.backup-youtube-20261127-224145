@@ -1,0 +1,262 @@
+from pathlib import Path
+from uuid import uuid4
+
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    HTTPException,
+    UploadFile
+)
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.api.v1.auth import get_current_user
+from app.db.session import get_db
+from app.models.project import Project
+from app.models.user import User
+from app.models.video import Video
+from app.services.video_processor import get_video_metadata
+from app.services.clip_pipeline import process_video_pipeline
+
+
+router = APIRouter(prefix="/videos", tags=["Videos"])
+
+PROJECT_ROOT = Path(__file__).resolve().parents[4]
+UPLOAD_DIR = PROJECT_ROOT / "storage" / "uploads"
+
+ALLOWED_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm"}
+MAX_FILE_SIZE = 5 * 1024 * 1024 * 1024
+
+
+def get_user_video(db, video_id, user_id):
+    return db.scalar(
+        select(Video)
+        .join(Project, Video.project_id == Project.id)
+        .where(
+            Video.id == video_id,
+            Project.user_id == user_id
+        )
+    )
+
+
+@router.post("/upload")
+async def upload_video(
+    file: UploadFile = File(...),
+    project_id: int | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    original_filename = Path(file.filename or "").name
+    extension = Path(original_filename).suffix.lower()
+
+    if extension not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="Format video harus MP4, MOV, MKV, atau WEBM."
+        )
+
+    if file.content_type and not file.content_type.startswith("video/"):
+        raise HTTPException(
+            status_code=400,
+            detail="File yang diunggah harus berupa video."
+        )
+
+    if project_id is not None:
+        project = db.scalar(
+            select(Project).where(
+                Project.id == project_id,
+                Project.user_id == current_user.id
+            )
+        )
+
+        if project is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Proyek tidak ditemukan."
+            )
+    else:
+        project = Project(
+            user_id=current_user.id,
+            name=Path(original_filename).stem[:200] or "Video Baru",
+            description="Proyek yang dibuat melalui upload video.",
+            status="created"
+        )
+
+        db.add(project)
+        db.flush()
+
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+    saved_filename = f"{uuid4().hex}{extension}"
+    destination = UPLOAD_DIR / saved_filename
+
+    total_size = 0
+
+    try:
+        with destination.open("wb") as output:
+            while True:
+                chunk = await file.read(1024 * 1024)
+
+                if not chunk:
+                    break
+
+                total_size += len(chunk)
+
+                if total_size > MAX_FILE_SIZE:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Ukuran video maksimal adalah 5 GB."
+                    )
+
+                output.write(chunk)
+
+        if total_size == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="File video kosong."
+            )
+
+        try:
+            metadata = get_video_metadata(str(destination))
+        except Exception as error:
+            raise HTTPException(
+                status_code=422,
+                detail="Video gagal dibaca atau diproses oleh FFprobe."
+            ) from error
+
+        video = Video(
+            project_id=project.id,
+            original_filename=original_filename,
+            storage_path=str(destination.relative_to(PROJECT_ROOT)),
+            file_size_bytes=total_size,
+            duration_seconds=metadata["duration_seconds"],
+            status="uploaded",
+            progress=0,
+            processing_stage="Menunggu pemrosesan",
+            error_message=None,
+            total_clips=0,
+            completed_clips=0
+        )
+
+        db.add(video)
+        db.commit()
+        db.refresh(video)
+
+        return {
+            "message": "Video berhasil diunggah.",
+            "video": {
+                "id": video.id,
+                "project_id": video.project_id,
+                "filename": video.original_filename,
+                "size_bytes": video.file_size_bytes,
+                "duration_seconds": video.duration_seconds,
+                "metadata": metadata,
+                "status": video.status,
+                "progress": video.progress,
+                "processing_stage": video.processing_stage
+            }
+        }
+
+    except Exception:
+        db.rollback()
+
+        if destination.exists():
+            destination.unlink()
+
+        raise
+
+    finally:
+        await file.close()
+
+
+@router.post("/{video_id}/process", status_code=202)
+def start_video_processing(
+    video_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    video = get_user_video(
+        db,
+        video_id,
+        current_user.id
+    )
+
+    if video is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Video tidak ditemukan."
+        )
+
+    if video.status == "processing":
+        raise HTTPException(
+            status_code=409,
+            detail="Video sedang diproses."
+        )
+
+    if video.status == "completed":
+        raise HTTPException(
+            status_code=409,
+            detail="Video sudah selesai diproses."
+        )
+
+    if video.status not in {"uploaded", "failed"}:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Status video tidak dapat diproses: {video.status}"
+        )
+
+    video.status = "processing"
+    video.progress = 0
+    video.processing_stage = "Menyiapkan video"
+    video.error_message = None
+    video.total_clips = 0
+    video.completed_clips = 0
+
+    db.commit()
+
+    background_tasks.add_task(
+        process_video_pipeline,
+        video.id
+    )
+
+    return {
+        "message": "Pemrosesan video berhasil dimulai.",
+        "video_id": video.id,
+        "status": "processing",
+        "progress": 0,
+        "processing_stage": "Menyiapkan video"
+    }
+
+
+@router.get("/{video_id}/progress")
+def get_video_progress(
+    video_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    video = get_user_video(
+        db,
+        video_id,
+        current_user.id
+    )
+
+    if video is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Video tidak ditemukan."
+        )
+
+    return {
+        "video_id": video.id,
+        "filename": video.original_filename,
+        "status": video.status,
+        "progress": video.progress,
+        "processing_stage": video.processing_stage,
+        "total_clips": video.total_clips,
+        "completed_clips": video.completed_clips,
+        "error_message": video.error_message
+    }

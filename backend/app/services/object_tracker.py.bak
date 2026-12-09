@@ -1,0 +1,44 @@
+from math import hypot
+
+
+class ObjectTracker:
+    def __init__(self, max_distance=0.20, max_missing=3):
+        self.max_distance = max_distance
+        self.max_missing = max_missing
+
+        self.previous_target = None
+        self.missing_frames = 0
+
+    def update(self, target):
+        if target is None:
+            self.missing_frames += 1
+
+            if self.missing_frames > self.max_missing:
+                self.previous_target = None
+
+            return self.previous_target
+
+        self.missing_frames = 0
+
+        if self.previous_target is None:
+            self.previous_target = target
+            return target
+
+        previous = self.previous_target
+
+        distance = hypot(
+            target["focus_x"] - previous["focus_x"],
+            target["focus_y"] - previous["focus_y"]
+        )
+
+        same_type = (
+            target["target_type"] == previous["target_type"]
+        )
+
+        if same_type and distance <= self.max_distance:
+            self.previous_target = target
+            return target
+
+        # Target baru terdeteksi.
+        self.previous_target = target
+        return target
